@@ -104,20 +104,51 @@ class HelperFunctions {
         """
     }
 
-    static String deployHelmChart(Map helm) {
+    static void deployHelmChart(Map helm) {
         def chartPath = helm.chartPath
         def release   = helm.release
         def namespace = helm.namespace
         def ecrUrl    = helm.ecrUrl
         def imageName = helm.imageName
         def imageTag  = helm.imageTag
-  
-        return """
-            helm upgrade ${release} ${chartPath} \
-                -f "${chartPath}/values.yaml" -f "${chartPath}/values-pre.yaml" \
-                --namespace ${namespace} --install --atomic \
-                --set cart.container.image.repo="${ecrUrl}/robot-shop-pre/${imageName}" \
-                --set cart.container.image.version=${imageTag}
-        """
+
+        withCredentials([file(credentialsId: 'jenkins-kubeconfig', variable: 'KUBECONFIG')]) {
+            sh """
+                helm upgrade ${release} ${chartPath} \
+                  -f "${chartPath}/values.yaml" -f "${chartPath}/values-pre.yaml" \
+                  --namespace ${namespace} --install --atomic \
+                  --set cart.container.image.repo="${ecrUrl}/robot-shop-pre/${imageName}" \
+                  --set cart.container.image.version=${imageTag}
+            """
+        }
     }
-}
+
+    static void verifyHelmDeployment(Map helm) {
+        def namespace       = helm.namespace
+        def release         = helm.release
+
+        withCredentials ([file(credentialsId: 'jenkins-kubeconfig', variable: 'KUBECONFIG')]) {
+            sh """
+                echo "Verifying resources for release: ${release} in namespace: ${namespace}"
+
+                resources=\$(kubectl get all -l app.kubernetes.io/instance=${release} -n ${namespace} \
+                    -o jsonpath='{range .items[*]}{.kind}:{.metadata.name}{"\\n"}{end}')
+
+                for r in \$resources; do
+                  kind=\$(echo \$r | cut -d: -f1)
+                  name=\$(echo \$r | cut -d: -f2)
+                  case \$kind in
+                    Deployment|StatefulSet|DaemonSet)
+                      echo "Checking rollout status for \$kind/\$name ..."
+                      kubectl rollout status \$kind/\$name -n ${namespace} || exit 1
+                      ;;
+                    *)
+                      echo "Skipping rollout check for \$kind/\$name"
+                      ;;
+                  esac
+                done
+
+                helm status ${release} -n ${namespace} --output table
+            """
+        }
+    }
